@@ -11,12 +11,25 @@ A zero-dependency, standard-library-only static AST auditor that catches the exa
 
 ## Requirements
 
-- Python 3.8+ (Stdlib only — zero `pip` dependencies).
+- Python 3.8+ (Stdlib only — zero runtime dependencies).
+
+## Installation (`v0.2.0`)
+
+```bash
+# Install CLI command directly from GitHub
+pip install git+https://github.com/ADevBelgie/zmb-audit.git
+
+# Or run standalone with zero install
+curl -sLO https://raw.githubusercontent.com/ADevBelgie/zmb-audit/main/zmb_audit.py
+```
 
 ## Usage
 
 ```bash
-# Audit current directory
+# Run via installed CLI entry point
+zmb-audit . --strict
+
+# Or run standalone script directly
 python zmb_audit.py
 
 # Audit specific repository path

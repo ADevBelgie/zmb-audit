@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zmb-audit"
+version = "0.2.0"
+description = "Zero-dependency Python AST auditor for AI-generated orphan modules, unresolved calls, and silent fallbacks"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { file = "LICENSE" }
+authors = [
+  { name = "Arthur Devresse & Zero Man Business (ZMB)" }
+]
+keywords = ["ast", "static-analysis", "linter", "ai-agents", "python", "dead-code"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ADevBelgie/zmb-audit"
+Repository = "https://github.com/ADevBelgie/zmb-audit"
+
+[project.scripts]
+zmb-audit = "zmb_audit:main"
+
+[tool.setuptools]
+py-modules = ["zmb_audit"]
