@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 FAILURE_MODE_REPORT_URL = "https://devresser.gumroad.com/l/zmb-failure-mode-report"
 
 UNIVERSAL_IGNORED_DIRS = {

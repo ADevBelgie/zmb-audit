@@ -1,0 +1,55 @@
+name: "ZMB Python AST Auditor"
+description: "Zero-dependency Python AST auditor for orphan modules, unresolved repo-class calls, and silent exception fallbacks."
+author: "Arthur Devresse & Zero Man Business (ZMB)"
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  path:
+    description: "Repository path to audit"
+    required: false
+    default: "."
+  strict:
+    description: "Fail with exit code 1 when orphan modules or unresolved attribute calls are detected"
+    required: false
+    default: "false"
+  sarif-file:
+    description: "Optional output path for SARIF v2.1.0 report (GitHub Code Scanning)"
+    required: false
+    default: ""
+  exclude:
+    description: "Space-separated directory names to exclude"
+    required: false
+    default: ""
+
+outputs:
+  sarif-file:
+    description: "Path to generated SARIF report (if requested)"
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run zmb-audit
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+      run: |
+        python - << 'PY'
+        import os, shlex, subprocess, sys
+        cmd = [sys.executable, os.path.join(os.environ["ACTION_PATH"], "zmb_audit.py"), os.environ.get("INPUT_PATH") or "."]
+        if (os.environ.get("INPUT_STRICT") or "").lower() == "true":
+            cmd.append("--strict")
+        sarif_file = (os.environ.get("INPUT_SARIF_FILE") or "").strip()
+        if sarif_file:
+            cmd.extend(["--sarif", "--out", sarif_file])
+        excl = shlex.split(os.environ.get("INPUT_EXCLUDE") or "")
+        if excl:
+            cmd.extend(["--exclude", *excl])
+        sys.exit(subprocess.call(cmd))
+        PY

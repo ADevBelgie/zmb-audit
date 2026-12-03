@@ -65,7 +65,7 @@ python zmb_audit.py /path/to/repository --exclude legacy_code experimental
 ================================================================
 ```
 
-## Drop-In GitHub Actions CI & Code Scanning (SARIF)
+## Drop-In GitHub Actions Marketplace & Code Scanning (SARIF)
 
 ```yaml
 name: Agent Code Audit
@@ -77,17 +77,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ADevBelgie/zmb-audit@v0.3.1
         with:
-          python-version: "3.12"
-      - run: |
-          pip install git+https://github.com/ADevBelgie/zmb-audit.git
-          zmb-audit . --sarif --out zmb-audit.sarif --strict
+          strict: "true"
+          sarif-file: zmb-audit.sarif
       - if: always()
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: zmb-audit.sarif
 ```
+
+## PyPI Trusted Publishing
+
+Releases published from `main` trigger [`.github/workflows/publish-pypi.yml`](.github/workflows/publish-pypi.yml) (`python -m build`, `twine check`, and OIDC `pypa/gh-action-pypi-publish`). Configure a PyPI Trusted Publisher pointing at `ADevBelgie/zmb-audit` (`environment: pypi`) once, then publish a GitHub Release for `v0.3.1`.
 
 ## Full Report & CI Governance Kit
 
