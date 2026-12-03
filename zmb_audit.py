@@ -11,10 +11,12 @@ common in AI-assisted and autonomous coding workflows:
 import ast
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+__version__ = "0.3.0"
 FAILURE_MODE_REPORT_URL = "https://devresser.gumroad.com/l/zmb-failure-mode-report"
 
 UNIVERSAL_IGNORED_DIRS = {
@@ -466,12 +468,87 @@ class CodebaseAuditor:
             "kernel_hook_status": hook_status,
         }
 
+    def to_sarif(self, report: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Converts audit findings into SARIF v2.1.0 for GitHub Code Scanning."""
+        rep = report if report is not None else self.generate_report()
+        rules = [
+            {
+                "id": "ZMB001",
+                "name": "OrphanModule",
+                "shortDescription": {"text": "Orphan Python module imported by nothing"},
+                "defaultConfiguration": {"level": "warning"},
+            },
+            {
+                "id": "ZMB002",
+                "name": "UnresolvedRepoAttributeCall",
+                "shortDescription": {"text": "Method call on repo class does not exist"},
+                "defaultConfiguration": {"level": "error"},
+            },
+            {
+                "id": "ZMB003",
+                "name": "SilentExceptionFallback",
+                "shortDescription": {"text": "Broad except swallows errors and returns empty default or pass"},
+                "defaultConfiguration": {"level": "warning"},
+            },
+        ]
+        results: List[Dict[str, Any]] = []
+
+        for mod in rep.get("orphan_modules", []):
+            mod_rel = mod.replace(".", "/")
+            uri = f"{mod_rel}.py"
+            if not (self.repo_dir / uri).exists() and (self.repo_dir / f"{mod_rel}/__init__.py").exists():
+                uri = f"{mod_rel}/__init__.py"
+            results.append({
+                "ruleId": "ZMB001",
+                "level": "warning",
+                "message": {"text": f"Orphan module '{mod}' is never imported by any file in the repository."},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}, "region": {"startLine": 1}}}],
+            })
+
+        for file_p, attrs in rep.get("unresolved_attributes", {}).items():
+            for attr in attrs:
+                results.append({
+                    "ruleId": "ZMB002",
+                    "level": "error",
+                    "message": {"text": f"Unresolved repo-class attribute call '{attr}'."},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": file_p}, "region": {"startLine": 1}}}],
+                })
+
+        for file_p, items in rep.get("silent_exception_fallbacks", {}).items():
+            for item in items:
+                m = re.match(r"line\s+(\d+):", str(item))
+                start_line = int(m.group(1)) if m else 1
+                results.append({
+                    "ruleId": "ZMB003",
+                    "level": "warning",
+                    "message": {"text": f"Silent broad-exception fallback ({item})."},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": file_p}, "region": {"startLine": start_line}}}],
+                })
+
+        return {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "zmb-audit",
+                        "version": __version__,
+                        "informationUri": "https://github.com/ADevBelgie/zmb-audit",
+                        "rules": rules,
+                    }
+                },
+                "results": results,
+            }],
+        }
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ZMB Standalone Codebase Auditor")
     parser.add_argument("repo_path", nargs="?", default=".", help="Path to repository to audit (default: .)")
     parser.add_argument("--exclude", nargs="*", default=[], help="Additional directory names to exclude")
     parser.add_argument("--json", action="store_true", help="Output results as JSON")
+    parser.add_argument("--sarif", action="store_true", help="Output results as SARIF v2.1.0 JSON for GitHub Code Scanning")
+    parser.add_argument("--out", type=str, default=None, help="Optional file path to write --json or --sarif output")
     parser.add_argument(
         "--strict",
         action="store_true",
@@ -483,8 +560,18 @@ def main() -> int:
     auditor = CodebaseAuditor(Path(args.repo_path), custom_ignored=custom_excl)
     report = auditor.generate_report()
 
-    if args.json:
-        print(json.dumps(report, indent=2))
+    if args.sarif:
+        rendered = json.dumps(auditor.to_sarif(report), indent=2)
+        if args.out:
+            Path(args.out).write_text(rendered, encoding="utf-8")
+        else:
+            print(rendered)
+    elif args.json:
+        rendered = json.dumps(report, indent=2)
+        if args.out:
+            Path(args.out).write_text(rendered, encoding="utf-8")
+        else:
+            print(rendered)
     else:
         print("\n" + "=" * 64)
         print(f"[AUDIT] ZMB STANDALONE REPOSITORY AUDIT: {report['repository']}")

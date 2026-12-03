@@ -41,6 +41,9 @@ python zmb_audit.py /path/to/repository --strict
 # Output structured JSON
 python zmb_audit.py /path/to/repository --json
 
+# Output SARIF v2.1.0 for GitHub Code Scanning
+zmb-audit /path/to/repository --sarif --out zmb-audit.sarif
+
 # Exclude custom directories
 python zmb_audit.py /path/to/repository --exclude legacy_code experimental
 ```
@@ -62,11 +65,13 @@ python zmb_audit.py /path/to/repository --exclude legacy_code experimental
 ================================================================
 ```
 
-## Drop-In GitHub Actions CI
+## Drop-In GitHub Actions CI & Code Scanning (SARIF)
 
 ```yaml
 name: Agent Code Audit
 on: [pull_request]
+permissions:
+  security-events: write
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -75,7 +80,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python zmb_audit.py . --strict
+      - run: |
+          pip install git+https://github.com/ADevBelgie/zmb-audit.git
+          zmb-audit . --sarif --out zmb-audit.sarif --strict
+      - if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: zmb-audit.sarif
 ```
 
 ## Full Report & CI Governance Kit
