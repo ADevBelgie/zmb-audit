@@ -1,5 +1,8 @@
 # ZMB Standalone Codebase Auditor (`zmb_audit.py`)
 
+[![PyPI version](https://img.shields.io/pypi/v/zmb-audit)](https://pypi.org/project/zmb-audit/)
+[![GitHub release](https://img.shields.io/github/v/release/ADevBelgie/zmb-audit)](https://github.com/ADevBelgie/zmb-audit/releases)
+
 A zero-dependency, standard-library-only static AST auditor that catches the exact failure modes AI coding agents introduce while passing unit tests.
 
 ## What It Catches
@@ -11,15 +14,18 @@ A zero-dependency, standard-library-only static AST auditor that catches the exa
 
 ## Requirements
 
-- Python 3.8+ (Stdlib only — zero runtime dependencies).
+- Python 3.8+ (Stdlib only, zero runtime dependencies).
 
-## Installation (`v0.2.0`)
+## Installation (`v0.3.1` on PyPI)
 
 ```bash
-# Install CLI command directly from GitHub
-pip install git+https://github.com/ADevBelgie/zmb-audit.git
+# Run immediately with pipx (zero manual install)
+pipx run zmb-audit . --strict
 
-# Or run standalone with zero install
+# Or install from PyPI
+pip install zmb-audit
+
+# Or download the standalone single-file script directly
 curl -sLO https://raw.githubusercontent.com/ADevBelgie/zmb-audit/main/zmb_audit.py
 ```
 
