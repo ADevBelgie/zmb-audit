@@ -1,5 +1,5 @@
 name: "ZMB Python AST Auditor"
-description: "Zero-dependency Python AST auditor for orphan modules, unresolved repo-class calls, and silent exception fallbacks."
+description: "Zero-dependency Python AST auditor for orphan modules, unresolved calls, silent exception fallbacks, and .zmb-audit.toml policies."
 author: "Arthur Devresse & Zero Man Business (ZMB)"
 branding:
   icon: "shield"
@@ -7,17 +7,29 @@ branding:
 
 inputs:
   path:
-    description: "Repository path to audit"
+    description: "Repository path(s) to audit (space-separated for multi-repo)"
     required: false
     default: "."
   strict:
-    description: "Fail with exit code 1 when orphan modules or unresolved attribute calls are detected"
+    description: "Fail with exit code 1 when policy gates fail or orphans/unresolved calls exist"
     required: false
     default: "false"
+  config:
+    description: "Optional path to .zmb-audit.toml policy configuration"
+    required: false
+    default: ""
   sarif-file:
     description: "Optional output path for SARIF v2.1.0 report (GitHub Code Scanning)"
     required: false
     default: ""
+  markdown-file:
+    description: "Optional output path for PR-ready Markdown audit summary"
+    required: false
+    default: ""
+  write-step-summary:
+    description: "Append Markdown audit summary to GITHUB_STEP_SUMMARY (true/false)"
+    required: false
+    default: "true"
   exclude:
     description: "Space-separated directory names to exclude"
     required: false
@@ -27,29 +39,80 @@ outputs:
   sarif-file:
     description: "Path to generated SARIF report (if requested)"
     value: ${{ inputs.sarif-file }}
+  markdown-file:
+    description: "Path to generated Markdown report (if requested)"
+    value: ${{ inputs.markdown-file }}
+  health-score:
+    description: "Computed repository health score (0-100)"
+    value: ${{ steps.audit.outputs.health_score }}
+  policy-passed:
+    description: "Whether .zmb-audit.toml policy gates passed (true/false)"
+    value: ${{ steps.audit.outputs.policy_passed }}
 
 runs:
   using: "composite"
   steps:
     - name: Run zmb-audit
+      id: audit
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
         INPUT_PATH: ${{ inputs.path }}
         INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_CONFIG: ${{ inputs.config }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_MARKDOWN_FILE: ${{ inputs.markdown-file }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-step-summary }}
         INPUT_EXCLUDE: ${{ inputs.exclude }}
       run: |
         python - << 'PY'
-        import os, shlex, subprocess, sys
-        cmd = [sys.executable, os.path.join(os.environ["ACTION_PATH"], "zmb_audit.py"), os.environ.get("INPUT_PATH") or "."]
-        if (os.environ.get("INPUT_STRICT") or "").lower() == "true":
-            cmd.append("--strict")
-        sarif_file = (os.environ.get("INPUT_SARIF_FILE") or "").strip()
-        if sarif_file:
-            cmd.extend(["--sarif", "--out", sarif_file])
+        import json, os, shlex, subprocess, sys, tempfile
+        script = os.path.join(os.environ["ACTION_PATH"], "zmb_audit.py")
+        paths = shlex.split(os.environ.get("INPUT_PATH") or ".") or ["."]
+        base_args = [sys.executable, script, *paths]
+        cfg = (os.environ.get("INPUT_CONFIG") or "").strip()
+        if cfg:
+            base_args.extend(["--config", cfg])
         excl = shlex.split(os.environ.get("INPUT_EXCLUDE") or "")
         if excl:
-            cmd.extend(["--exclude", *excl])
+            base_args.extend(["--exclude", *excl])
+
+        # Capture structured JSON telemetry first
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+            json_tmp = tf.name
+        subprocess.call([*base_args, "--json", "--out", json_tmp])
+        try:
+            rep = json.loads(open(json_tmp, encoding="utf-8").read())
+            if "health_score" in rep:
+                hs = rep["health_score"]
+                passed = bool(rep.get("policy_passed", True))
+            else:
+                hs = rep.get("average_health_score", 0)
+                passed = bool(rep.get("all_passed", True))
+            gh_out = os.environ.get("GITHUB_OUTPUT")
+            if gh_out:
+                with open(gh_out, "a", encoding="utf-8") as f:
+                    f.write(f"health_score={hs}\n")
+                    f.write(f"policy_passed={'true' if passed else 'false'}\n")
+        finally:
+            try:
+                os.unlink(json_tmp)
+            except OSError:
+                pass
+
+        sarif_file = (os.environ.get("INPUT_SARIF_FILE") or "").strip()
+        if sarif_file:
+            subprocess.call([*base_args, "--sarif", "--out", sarif_file])
+
+        md_file = (os.environ.get("INPUT_MARKDOWN_FILE") or "").strip()
+        if md_file:
+            subprocess.call([*base_args, "--markdown", "--out", md_file])
+
+        cmd = list(base_args)
+        if (os.environ.get("INPUT_STRICT") or "").lower() == "true":
+            cmd.append("--strict")
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if (os.environ.get("INPUT_WRITE_SUMMARY") or "true").lower() == "true" and summary_path:
+            cmd.extend(["--summary-file", summary_path])
         sys.exit(subprocess.call(cmd))
         PY

@@ -5,19 +5,27 @@ common in AI-assisted and autonomous coding workflows:
 1. Orphan Modules (non-test modules imported by nothing)
 2. Unresolved Attribute Calls (calls on local repo classes to missing methods)
 3. Silent Exception Fallbacks (broad except blocks returning empty defaults)
-4. Git Pre-Commit Guard Status
+4. Custom .zmb-audit.toml Policy Rules (forbidden imports, banned calls, thresholds)
+5. Multi-Repo Audits, Markdown PR Summaries, SARIF v2.1.0, and Git Hook Status
 """
 
 import ast
 import argparse
+import fnmatch
 import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-__version__ = "0.3.1"
+try:
+    import tomllib as _tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.8-3.10 fallback
+    _tomllib = None
+
+__version__ = "0.4.0"
 FAILURE_MODE_REPORT_URL = "https://devresser.gumroad.com/l/zmb-failure-mode-report"
+TEAM_POLICY_PACK_URL = "https://devresser.gumroad.com/l/zmb-failure-mode-report"
 
 UNIVERSAL_IGNORED_DIRS = {
     "venv", ".venv", "env", ".env", "node_modules", "build", "dist",
@@ -59,10 +67,113 @@ def _is_logging_call(stmt: ast.AST) -> bool:
     return False
 
 
+def _parse_simple_toml(raw_text: str) -> Dict[str, Any]:
+    """Minimal fallback parser for flat/sectioned .zmb-audit.toml files on Python < 3.11."""
+    data: Dict[str, Any] = {}
+    section: Optional[str] = None
+    buf = ""
+    key_pending: Optional[str] = None
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        if key_pending is not None:
+            buf += " " + stripped
+            if "]" in stripped:
+                raw_val = buf.strip()
+                key_name = key_pending
+                key_pending = None
+                buf = ""
+                parsed = json.loads(raw_val.replace("'", '"'))
+                target = data.setdefault(section, {}) if section else data
+                target[key_name] = parsed
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            data.setdefault(section, {})
+            continue
+        if "=" not in stripped:
+            continue
+        k, v = [part.strip() for part in stripped.split("=", 1)]
+        if v.startswith("[") and "]" not in v:
+            key_pending = k
+            buf = v
+            continue
+        target = data.setdefault(section, {}) if section else data
+        if v.startswith("[") or v.startswith('"') or v.startswith("'"):
+            target[k] = json.loads(v.replace("'", '"'))
+        elif v.lower() in ("true", "false"):
+            target[k] = v.lower() == "true"
+        else:
+            try:
+                target[k] = int(v)
+            except ValueError:
+                target[k] = v.strip('"\'')
+    return data
+
+
+def _as_str_list(val: Any) -> List[str]:
+    if not val:
+        return []
+    if isinstance(val, str):
+        return [val]
+    return [str(x).strip() for x in val if str(x).strip()]
+
+
+def _as_opt_int(val: Any) -> Optional[int]:
+    if val is None or val == "":
+        return None
+    return int(val)
+
+
+def load_policy_config(config_path: Path) -> Dict[str, Any]:
+    """Loads policy thresholds and AST rules from a .zmb-audit.toml file."""
+    path = Path(config_path).resolve()
+    raw_text = path.read_text(encoding="utf-8")
+    if _tomllib is not None:
+        parsed = _tomllib.loads(raw_text)
+    else:  # pragma: no cover
+        parsed = _parse_simple_toml(raw_text)
+
+    sec = parsed.get("policy") if isinstance(parsed.get("policy"), dict) else {}
+    merged: Dict[str, Any] = dict(parsed)
+    merged.update(sec)
+
+    return {
+        "min_health_score": _as_opt_int(merged.get("min_health_score")),
+        "max_orphans": _as_opt_int(merged.get("max_orphans")),
+        "max_unresolved": _as_opt_int(merged.get("max_unresolved")),
+        "max_silent_fallbacks": _as_opt_int(merged.get("max_silent_fallbacks")),
+        "ignore_paths": _as_str_list(merged.get("ignore_paths")),
+        "allow_orphan_modules": _as_str_list(merged.get("allow_orphan_modules")),
+        "forbidden_imports": _as_str_list(merged.get("forbidden_imports")),
+        "banned_calls": _as_str_list(merged.get("banned_calls")),
+    }
+
+
+def _dotted_name(node: ast.AST) -> str:
+    parts: List[str] = []
+    cur: Optional[ast.AST] = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
 class CodebaseAuditor:
     """Standalone static and AST code auditor for Python repositories."""
 
-    def __init__(self, repo_dir: Path, custom_ignored: Optional[Set[str]] = None):
+    def __init__(
+        self,
+        repo_dir: Path,
+        custom_ignored: Optional[Set[str]] = None,
+        policy: Optional[Dict[str, Any]] = None,
+        config_path: Optional[Path] = None,
+        auto_config: bool = True,
+    ):
         self.repo_dir = Path(repo_dir).resolve()
         if not self.repo_dir.exists() or not self.repo_dir.is_dir():
             raise ValueError(f"Target repository directory does not exist: {self.repo_dir}")
@@ -70,14 +181,43 @@ class CodebaseAuditor:
         if custom_ignored:
             self.ignored_dirs.update(custom_ignored)
 
+        self.config_path: Optional[Path] = None
+        if policy is not None:
+            resolved_policy = dict(policy)
+        elif config_path is not None:
+            self.config_path = Path(config_path).resolve()
+            resolved_policy = load_policy_config(self.config_path)
+        elif auto_config and (self.repo_dir / ".zmb-audit.toml").is_file():
+            self.config_path = (self.repo_dir / ".zmb-audit.toml").resolve()
+            resolved_policy = load_policy_config(self.config_path)
+        else:
+            resolved_policy = {}
+
+        self.policy: Dict[str, Any] = {
+            "min_health_score": _as_opt_int(resolved_policy.get("min_health_score")),
+            "max_orphans": _as_opt_int(resolved_policy.get("max_orphans")),
+            "max_unresolved": _as_opt_int(resolved_policy.get("max_unresolved")),
+            "max_silent_fallbacks": _as_opt_int(resolved_policy.get("max_silent_fallbacks")),
+            "ignore_paths": _as_str_list(resolved_policy.get("ignore_paths")),
+            "allow_orphan_modules": _as_str_list(resolved_policy.get("allow_orphan_modules")),
+            "forbidden_imports": _as_str_list(resolved_policy.get("forbidden_imports")),
+            "banned_calls": _as_str_list(resolved_policy.get("banned_calls")),
+        }
+
     def _is_ignored(self, path: Path) -> bool:
-        """Returns True if any parent directory is in ignored_dirs or starts with a dot."""
+        """Returns True if any parent directory is ignored or path matches policy ignore_paths."""
         try:
-            rel_parts = path.relative_to(self.repo_dir).parts
+            rel_path = path.relative_to(self.repo_dir)
+            rel_posix = rel_path.as_posix()
+            rel_parts = rel_path.parts
         except ValueError:
+            rel_posix = path.as_posix()
             rel_parts = path.parts
         for part in rel_parts[:-1]:
             if part.startswith(".") or part in self.ignored_dirs:
+                return True
+        for pattern in self.policy.get("ignore_paths", []):
+            if fnmatch.fnmatch(rel_posix, pattern):
                 return True
         return False
 
@@ -125,7 +265,14 @@ class CodebaseAuditor:
                         if alias.name != "*":
                             imported_names.add(alias.name.split(".")[0])
 
-        return sorted(module_names - imported_names)
+        orphans = sorted(module_names - imported_names)
+        allow_patterns = self.policy.get("allow_orphan_modules") or []
+        if not allow_patterns:
+            return orphans
+        return [
+            mod for mod in orphans
+            if not any(fnmatch.fnmatch(mod, pat) or mod == pat for pat in allow_patterns)
+        ]
 
     def _collect_repo_classes(
         self, py_files: List[Path]
@@ -418,6 +565,69 @@ class CodebaseAuditor:
                 findings[rel_p] = hits
         return findings
 
+    def audit_policy_rules(self) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+        """Scans non-test code for custom forbidden_imports and banned_calls rules."""
+        forb = self.policy.get("forbidden_imports") or []
+        banned = self.policy.get("banned_calls") or []
+        if not forb and not banned:
+            return {}, {}
+
+        forbidden_hits: Dict[str, List[str]] = {}
+        banned_hits: Dict[str, List[str]] = {}
+
+        for path in self._get_python_files(include_tests=False):
+            tree = self._parse_file(path)
+            if tree is None:
+                continue
+            rel_p = path.relative_to(self.repo_dir).as_posix()
+            f_list: List[str] = []
+            b_list: List[str] = []
+
+            for node in ast.walk(tree):
+                if forb and isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if any(alias.name == pat or alias.name.startswith(pat + ".") for pat in forb):
+                            f_list.append(f"line {node.lineno}: forbidden import '{alias.name}'")
+                elif forb and isinstance(node, ast.ImportFrom) and node.module:
+                    if any(node.module == pat or node.module.startswith(pat + ".") for pat in forb):
+                        f_list.append(f"line {node.lineno}: forbidden import '{node.module}'")
+                elif banned and isinstance(node, ast.Call):
+                    call_name = _dotted_name(node.func)
+                    if call_name and any(call_name == pat or call_name.endswith("." + pat) for pat in banned):
+                        b_list.append(f"line {node.lineno}: banned call '{call_name}()'")
+
+            if f_list:
+                forbidden_hits[rel_p] = f_list
+            if b_list:
+                banned_hits[rel_p] = b_list
+
+        return forbidden_hits, banned_hits
+
+    def evaluate_policy_gates(self, report: Dict[str, Any]) -> Dict[str, Any]:
+        """Evaluates .zmb-audit.toml threshold and rule gates against a report."""
+        violations: List[str] = []
+        min_hs = self.policy.get("min_health_score")
+        max_orph = self.policy.get("max_orphans")
+        max_unres = self.policy.get("max_unresolved")
+        max_sil = self.policy.get("max_silent_fallbacks")
+
+        if min_hs is not None and int(report.get("health_score", 0)) < int(min_hs):
+            violations.append(f"health_score {report.get('health_score', 0)} < min_health_score {min_hs}")
+        if max_orph is not None and int(report.get("orphan_count", 0)) > int(max_orph):
+            violations.append(f"orphan_count {report.get('orphan_count', 0)} > max_orphans {max_orph}")
+        if max_unres is not None and int(report.get("unresolved_count", 0)) > int(max_unres):
+            violations.append(f"unresolved_count {report.get('unresolved_count', 0)} > max_unresolved {max_unres}")
+        if max_sil is not None and int(report.get("silent_fallback_count", 0)) > int(max_sil):
+            violations.append(
+                f"silent_fallback_count {report.get('silent_fallback_count', 0)} > max_silent_fallbacks {max_sil}"
+            )
+        if int(report.get("forbidden_import_count", 0)) > 0:
+            violations.append(f"forbidden_import_count {report.get('forbidden_import_count', 0)} > 0")
+        if int(report.get("banned_call_count", 0)) > 0:
+            violations.append(f"banned_call_count {report.get('banned_call_count', 0)} > 0")
+
+        return {"passed": len(violations) == 0, "violations": violations}
+
     def audit_kernel_hook_protection(self) -> Dict[str, Any]:
         """Inspects whether git pre-commit hook exists and enforces out-of-process checks."""
         git_hook = self.repo_dir / ".git" / "hooks" / "pre-commit"
@@ -440,23 +650,30 @@ class CodebaseAuditor:
         orphans = self.audit_orphan_modules()
         unresolved = self.audit_unresolved_attribute_calls()
         fallbacks = self.audit_silent_exception_fallbacks()
+        forbidden_hits, banned_hits = self.audit_policy_rules()
         hook_status = self.audit_kernel_hook_protection()
 
         py_files = self._get_python_files(include_tests=True)
         total_py = len(py_files)
         unresolved_count = sum(len(v) for v in unresolved.values())
         fallback_count = sum(len(v) for v in fallbacks.values())
+        forbidden_count = sum(len(v) for v in forbidden_hits.values())
+        banned_count = sum(len(v) for v in banned_hits.values())
+
         orphan_penalty = min(45, len(orphans) * 5)
         unresolved_penalty = min(45, unresolved_count * 10)
         fallback_penalty = min(30, fallback_count * 2)
+        policy_penalty = min(25, (forbidden_count + banned_count) * 5)
         hook_penalty = 0 if hook_status.get("installed") else 10
         health_score = max(
             0,
-            100 - orphan_penalty - unresolved_penalty - fallback_penalty - hook_penalty,
+            100 - orphan_penalty - unresolved_penalty - fallback_penalty - policy_penalty - hook_penalty,
         )
 
-        return {
+        report: Dict[str, Any] = {
+            "version": __version__,
             "repository": str(self.repo_dir.as_posix()),
+            "config_path": str(self.config_path.as_posix()) if self.config_path else None,
             "total_python_files": total_py,
             "health_score": health_score,
             "orphan_modules": orphans,
@@ -465,8 +682,16 @@ class CodebaseAuditor:
             "unresolved_count": unresolved_count,
             "silent_exception_fallbacks": fallbacks,
             "silent_fallback_count": fallback_count,
+            "forbidden_imports": forbidden_hits,
+            "forbidden_import_count": forbidden_count,
+            "banned_calls": banned_hits,
+            "banned_call_count": banned_count,
             "kernel_hook_status": hook_status,
         }
+        gate = self.evaluate_policy_gates(report)
+        report["policy_passed"] = gate["passed"]
+        report["policy_violations"] = gate["violations"]
+        return report
 
     def to_sarif(self, report: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Converts audit findings into SARIF v2.1.0 for GitHub Code Scanning."""
@@ -491,6 +716,23 @@ class CodebaseAuditor:
                 "defaultConfiguration": {"level": "warning"},
             },
         ]
+        include_forb = bool(self.policy.get("forbidden_imports") or rep.get("forbidden_import_count"))
+        include_banned = bool(self.policy.get("banned_calls") or rep.get("banned_call_count"))
+        if include_forb:
+            rules.append({
+                "id": "ZMB004",
+                "name": "ForbiddenImport",
+                "shortDescription": {"text": "Import disallowed by .zmb-audit.toml policy"},
+                "defaultConfiguration": {"level": "error"},
+            })
+        if include_banned:
+            rules.append({
+                "id": "ZMB005",
+                "name": "BannedCall",
+                "shortDescription": {"text": "Function or API call banned by .zmb-audit.toml policy"},
+                "defaultConfiguration": {"level": "error"},
+            })
+
         results: List[Dict[str, Any]] = []
 
         for mod in rep.get("orphan_modules", []):
@@ -525,6 +767,28 @@ class CodebaseAuditor:
                     "locations": [{"physicalLocation": {"artifactLocation": {"uri": file_p}, "region": {"startLine": start_line}}}],
                 })
 
+        for file_p, items in rep.get("forbidden_imports", {}).items():
+            for item in items:
+                m = re.match(r"line\s+(\d+):", str(item))
+                start_line = int(m.group(1)) if m else 1
+                results.append({
+                    "ruleId": "ZMB004",
+                    "level": "error",
+                    "message": {"text": f"Policy violation ({item})."},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": file_p}, "region": {"startLine": start_line}}}],
+                })
+
+        for file_p, items in rep.get("banned_calls", {}).items():
+            for item in items:
+                m = re.match(r"line\s+(\d+):", str(item))
+                start_line = int(m.group(1)) if m else 1
+                results.append({
+                    "ruleId": "ZMB005",
+                    "level": "error",
+                    "message": {"text": f"Policy violation ({item})."},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": file_p}, "region": {"startLine": start_line}}}],
+                })
+
         return {
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
             "version": "2.1.0",
@@ -541,76 +805,246 @@ class CodebaseAuditor:
             }],
         }
 
+    def to_markdown(self, report: Optional[Dict[str, Any]] = None) -> str:
+        """Renders a GitHub PR / Step Summary friendly Markdown audit report."""
+        rep = report if report is not None else self.generate_report()
+        repo_name = Path(rep.get("repository") or ".").name
+        badge = "PASS" if rep.get("policy_passed", True) else "FAIL"
+        lines: List[str] = [
+            f"## zmb-audit Summary: `{repo_name}` ({badge})",
+            "",
+            "| Metric | Value |",
+            "|---|---|",
+            f"| Health Score | **{rep.get('health_score', 0)}/100** |",
+            f"| Python Files | {rep.get('total_python_files', 0)} |",
+            f"| Orphan Modules | {rep.get('orphan_count', 0)} |",
+            f"| Unresolved Calls | {rep.get('unresolved_count', 0)} |",
+            f"| Silent Fallbacks | {rep.get('silent_fallback_count', 0)} |",
+            f"| Policy Violations | {rep.get('forbidden_import_count', 0) + rep.get('banned_call_count', 0)} rules / {len(rep.get('policy_violations', []))} gates |",
+            "",
+        ]
+        if rep.get("policy_violations"):
+            lines.append("### Policy Gate Violations")
+            for v in rep["policy_violations"]:
+                lines.append(f"- {v}")
+            lines.append("")
+        if rep.get("orphan_modules"):
+            lines.append("### Orphan Modules")
+            for m in rep["orphan_modules"][:10]:
+                lines.append(f"- `{m}.py`")
+            lines.append("")
+        if rep.get("unresolved_attributes"):
+            lines.append("### Unresolved Repo-Class Attribute Calls")
+            for fp, attrs in list(rep["unresolved_attributes"].items())[:10]:
+                lines.append(f"- `{fp}`: {', '.join(attrs)}")
+            lines.append("")
+        if rep.get("forbidden_imports") or rep.get("banned_calls"):
+            lines.append("### Forbidden Imports & Banned Calls")
+            for fp, hits in list(rep.get("forbidden_imports", {}).items())[:10]:
+                for h in hits[:3]:
+                    lines.append(f"- `{fp}`: {h}")
+            for fp, hits in list(rep.get("banned_calls", {}).items())[:10]:
+                for h in hits[:3]:
+                    lines.append(f"- `{fp}`: {h}")
+            lines.append("")
+        lines.append(
+            f"_zmb-audit v{__version__} · [Team/CI Policy Pack & Governance Kit]({TEAM_POLICY_PACK_URL})_"
+        )
+        return "\n".join(lines).rstrip() + "\n"
+
+
+def audit_multiple_repos(
+    repo_paths: Sequence[Path],
+    custom_ignored: Optional[Set[str]] = None,
+    policy: Optional[Dict[str, Any]] = None,
+    config_path: Optional[Path] = None,
+    auto_config: bool = True,
+) -> Dict[str, Any]:
+    """Audits multiple repository paths and returns a consolidated summary."""
+    repos: List[Dict[str, Any]] = []
+    for rp in repo_paths:
+        auditor = CodebaseAuditor(
+            Path(rp),
+            custom_ignored=custom_ignored,
+            policy=policy,
+            config_path=config_path,
+            auto_config=auto_config,
+        )
+        repos.append(auditor.generate_report())
+
+    count = len(repos)
+    avg_health = round(sum(int(r.get("health_score", 0)) for r in repos) / count, 1) if count else 0.0
+    total_orphans = sum(int(r.get("orphan_count", 0)) for r in repos)
+    total_unresolved = sum(int(r.get("unresolved_count", 0)) for r in repos)
+    total_fallbacks = sum(int(r.get("silent_fallback_count", 0)) for r in repos)
+    all_passed = all(bool(r.get("policy_passed", True)) for r in repos)
+    return {
+        "version": __version__,
+        "repo_count": count,
+        "average_health_score": avg_health,
+        "total_orphans": total_orphans,
+        "total_unresolved": total_unresolved,
+        "total_silent_fallbacks": total_fallbacks,
+        "all_passed": all_passed,
+        "repositories": repos,
+    }
+
+
+def render_multi_markdown(multi_report: Dict[str, Any]) -> str:
+    """Renders a multi-repository Markdown summary table."""
+    lines: List[str] = [
+        f"## zmb-audit Multi-Repo Summary ({multi_report.get('repo_count', 0)} repositories)",
+        "",
+        f"- **Average Health Score**: `{multi_report.get('average_health_score', 0.0)}/100`",
+        f"- **All Policy Gates Passed**: `{multi_report.get('all_passed', True)}`",
+        "",
+        "| Repository | Files | Health | Orphans | Unresolved | Silent Fallbacks | Policy |",
+        "|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for r in multi_report.get("repositories", []):
+        name = Path(r.get("repository") or ".").name
+        pol = "PASS" if r.get("policy_passed", True) else "FAIL"
+        lines.append(
+            f"| `{name}` | {r.get('total_python_files', 0)} | {r.get('health_score', 0)}/100 "
+            f"| {r.get('orphan_count', 0)} | {r.get('unresolved_count', 0)} "
+            f"| {r.get('silent_fallback_count', 0)} | {pol} |"
+        )
+    lines.append("")
+    lines.append(f"_zmb-audit v{__version__} · [Team/CI Policy Pack & Governance Kit]({TEAM_POLICY_PACK_URL})_")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _strict_failed(auditor: CodebaseAuditor, report: Dict[str, Any]) -> bool:
+    if not report.get("policy_passed", True):
+        return True
+    has_threshold = (
+        auditor.policy.get("max_orphans") is not None
+        or auditor.policy.get("max_unresolved") is not None
+    )
+    if not has_threshold:
+        return bool(report.get("orphan_count", 0) > 0 or report.get("unresolved_count", 0) > 0)
+    return False
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ZMB Standalone Codebase Auditor")
-    parser.add_argument("repo_path", nargs="?", default=".", help="Path to repository to audit (default: .)")
+    parser.add_argument("repo_paths", nargs="*", default=["."], help="One or more repository paths to audit (default: .)")
     parser.add_argument("--exclude", nargs="*", default=[], help="Additional directory names to exclude")
+    parser.add_argument("--config", type=str, default=None, help="Path to a custom .zmb-audit.toml policy file")
+    parser.add_argument("--no-config", action="store_true", help="Disable auto-loading repo .zmb-audit.toml")
     parser.add_argument("--json", action="store_true", help="Output results as JSON")
+    parser.add_argument("--markdown", action="store_true", help="Output results as a PR-ready Markdown summary")
     parser.add_argument("--sarif", action="store_true", help="Output results as SARIF v2.1.0 JSON for GitHub Code Scanning")
-    parser.add_argument("--out", type=str, default=None, help="Optional file path to write --json or --sarif output")
+    parser.add_argument("--out", type=str, default=None, help="Optional file path to write --json, --sarif, or --markdown output")
+    parser.add_argument("--summary-file", type=str, default=None, help="Optional path to write Markdown summary (e.g. GITHUB_STEP_SUMMARY)")
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Exit with code 1 if orphan modules or unresolved repo-class attribute calls are detected",
+        help="Exit with code 1 if policy gates fail or (without custom thresholds) orphans/unresolved calls exist",
     )
     args = parser.parse_args()
 
     custom_excl = set(args.exclude) if args.exclude else None
-    auditor = CodebaseAuditor(Path(args.repo_path), custom_ignored=custom_excl)
-    report = auditor.generate_report()
+    cfg_path = Path(args.config) if args.config else None
+    auto_cfg = not args.no_config
+    paths = [Path(p) for p in (args.repo_paths or ["."])]
 
-    if args.sarif:
-        rendered = json.dumps(auditor.to_sarif(report), indent=2)
+    if len(paths) == 1:
+        auditor = CodebaseAuditor(paths[0], custom_ignored=custom_excl, config_path=cfg_path, auto_config=auto_cfg)
+        report = auditor.generate_report()
+        md_text = auditor.to_markdown(report)
+        strict_fail = _strict_failed(auditor, report)
+
+        if args.summary_file:
+            Path(args.summary_file).write_text(md_text, encoding="utf-8")
+
+        if args.sarif:
+            rendered = json.dumps(auditor.to_sarif(report), indent=2)
+            if args.out:
+                Path(args.out).write_text(rendered, encoding="utf-8")
+            else:
+                print(rendered)
+        elif args.json:
+            rendered = json.dumps(report, indent=2)
+            if args.out:
+                Path(args.out).write_text(rendered, encoding="utf-8")
+            else:
+                print(rendered)
+        elif args.markdown:
+            if args.out:
+                Path(args.out).write_text(md_text, encoding="utf-8")
+            else:
+                print(md_text)
+        else:
+            print("\n" + "=" * 64)
+            print(f"[AUDIT] ZMB STANDALONE REPOSITORY AUDIT: {report['repository']}")
+            print("=" * 64)
+            print(f"[*] Health Score:        {report['health_score']}/100")
+            print(f"[*] Total Python Files:  {report['total_python_files']}")
+            print(f"[*] Pre-Commit Guard:    {report['kernel_hook_status']['status']}")
+            if report.get("config_path"):
+                print(f"[*] Policy Config:       {report['config_path']} ({'PASS' if report['policy_passed'] else 'FAIL'})")
+            print("-" * 64)
+
+            if report["orphan_modules"]:
+                print(f"[!] Orphan Modules Detected ({report['orphan_count']}):")
+                for m in report["orphan_modules"]:
+                    print(f"   - {m}.py (imported by nothing)")
+            else:
+                print("[OK] Zero Orphan Modules detected.")
+
+            if report["unresolved_attributes"]:
+                print(f"\n[!] Unresolved Repo-Class Attribute Calls ({report['unresolved_count']}):")
+                for file_p, attrs in report["unresolved_attributes"].items():
+                    print(f"   - {file_p}: {', '.join(attrs)}")
+            else:
+                print("[OK] Zero unresolved repo-class attribute calls.")
+
+            if report["silent_exception_fallbacks"]:
+                print(f"\n[!] Silent Exception Fallbacks ({report['silent_fallback_count']}):")
+                for file_p, items in report["silent_exception_fallbacks"].items():
+                    for item in items[:5]:
+                        print(f"   - {file_p} ({item})")
+                    if len(items) > 5:
+                        print(f"   - {file_p} (+{len(items) - 5} more)")
+            else:
+                print("[OK] Zero silent broad-exception fallbacks.")
+
+            if report.get("policy_violations"):
+                print("\n[!] Policy Gate Violations:")
+                for pv in report["policy_violations"]:
+                    print(f"   - {pv}")
+
+            print("\n" + "=" * 64)
+            print(f"Full 10-chapter failure-mode report & CI Governance Kit: {FAILURE_MODE_REPORT_URL}")
+            print("=" * 64 + "\n")
+
+        return 1 if (args.strict and strict_fail) else 0
+
+    multi = audit_multiple_repos(paths, custom_ignored=custom_excl, config_path=cfg_path, auto_config=auto_cfg)
+    md_text = render_multi_markdown(multi)
+    if args.summary_file:
+        Path(args.summary_file).write_text(md_text, encoding="utf-8")
+
+    if args.json:
+        rendered = json.dumps(multi, indent=2)
         if args.out:
             Path(args.out).write_text(rendered, encoding="utf-8")
         else:
             print(rendered)
-    elif args.json:
-        rendered = json.dumps(report, indent=2)
+    elif args.markdown:
         if args.out:
-            Path(args.out).write_text(rendered, encoding="utf-8")
+            Path(args.out).write_text(md_text, encoding="utf-8")
         else:
-            print(rendered)
+            print(md_text)
     else:
-        print("\n" + "=" * 64)
-        print(f"[AUDIT] ZMB STANDALONE REPOSITORY AUDIT: {report['repository']}")
-        print("=" * 64)
-        print(f"[*] Health Score:        {report['health_score']}/100")
-        print(f"[*] Total Python Files:  {report['total_python_files']}")
-        print(f"[*] Pre-Commit Guard:    {report['kernel_hook_status']['status']}")
-        print("-" * 64)
+        print(md_text)
 
-        if report["orphan_modules"]:
-            print(f"[!] Orphan Modules Detected ({report['orphan_count']}):")
-            for m in report["orphan_modules"]:
-                print(f"   - {m}.py (imported by nothing)")
-        else:
-            print("[OK] Zero Orphan Modules detected.")
-
-        if report["unresolved_attributes"]:
-            print(f"\n[!] Unresolved Repo-Class Attribute Calls ({report['unresolved_count']}):")
-            for file_p, attrs in report["unresolved_attributes"].items():
-                print(f"   - {file_p}: {', '.join(attrs)}")
-        else:
-            print("[OK] Zero unresolved repo-class attribute calls.")
-
-        if report["silent_exception_fallbacks"]:
-            print(f"\n[!] Silent Exception Fallbacks ({report['silent_fallback_count']}):")
-            for file_p, items in report["silent_exception_fallbacks"].items():
-                for item in items[:5]:
-                    print(f"   - {file_p} ({item})")
-                if len(items) > 5:
-                    print(f"   - {file_p} (+{len(items) - 5} more)")
-        else:
-            print("[OK] Zero silent broad-exception fallbacks.")
-
-        print("\n" + "=" * 64)
-        print(f"Full 10-chapter failure-mode report & CI Governance Kit: {FAILURE_MODE_REPORT_URL}")
-        print("=" * 64 + "\n")
-
-    if args.strict and (report["orphan_count"] > 0 or report["unresolved_count"] > 0):
-        return 1
+    if args.strict:
+        for rp, rep in zip(paths, multi["repositories"]):
+            aud = CodebaseAuditor(rp, custom_ignored=custom_excl, config_path=cfg_path, auto_config=auto_cfg)
+            if _strict_failed(aud, rep):
+                return 1
     return 0
 
 
