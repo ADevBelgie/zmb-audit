@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover - Python 3.8-3.10 fallback
     _tomllib = None
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 FAILURE_MODE_REPORT_URL = "https://devresser.gumroad.com/l/zmb-failure-mode-report"
 TEAM_POLICY_PACK_URL = "https://devresser.gumroad.com/l/zmb-failure-mode-report"
 

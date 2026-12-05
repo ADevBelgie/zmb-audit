@@ -1,5 +1,5 @@
 name: "ZMB Python AST Auditor"
-description: "Zero-dependency Python AST auditor for orphan modules, unresolved calls, silent exception fallbacks, and .zmb-audit.toml policies."
+description: "Zero-dep Python AST auditor for orphan modules, unresolved calls, silent fallbacks, and .zmb-audit.toml rules."
 author: "Arthur Devresse & Zero Man Business (ZMB)"
 branding:
   icon: "shield"

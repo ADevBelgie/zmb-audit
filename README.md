@@ -17,7 +17,7 @@ A zero-dependency, standard-library-only static AST auditor that catches the exa
 
 - Python 3.8+ (Stdlib only, zero runtime dependencies).
 
-## Installation (`v0.4.0`)
+## Installation (`v0.4.1`)
 
 ```bash
 # Run immediately with pipx (zero manual install)
@@ -78,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ADevBelgie/zmb-audit@v0.4.0
+      - uses: ADevBelgie/zmb-audit@v0.4.1
         with:
           strict: "true"
           config: ".zmb-audit.toml"
