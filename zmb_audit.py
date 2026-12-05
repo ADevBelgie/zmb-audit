@@ -6,7 +6,7 @@ common in AI-assisted and autonomous coding workflows:
 2. Unresolved Attribute Calls (calls on local repo classes to missing methods)
 3. Silent Exception Fallbacks (broad except blocks returning empty defaults)
 4. Custom .zmb-audit.toml Policy Rules (forbidden imports, banned calls, thresholds)
-5. Multi-Repo Audits, Markdown PR Summaries, SARIF v2.1.0, and Git Hook Status
+5. Multi-Repo Audits, Markdown PR Summaries, SARIF v2.1.0, GitHub Annotations, and Secret/Shell Checks
 """
 
 import ast
@@ -23,9 +23,16 @@ try:
 except ImportError:  # pragma: no cover - Python 3.8-3.10 fallback
     _tomllib = None
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 FAILURE_MODE_REPORT_URL = "https://devresser.gumroad.com/l/zmb-failure-mode-report"
-TEAM_POLICY_PACK_URL = "https://devresser.gumroad.com/l/zmb-failure-mode-report"
+TEAM_POLICY_PACK_URL = "https://devresser.gumroad.com/l/yqrwka"
+
+SECRET_LITERAL_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("github_token", r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"),
+    ("google_api_key", r"AIza[0-9A-Za-z_-]{30,}"),
+    ("openai_or_stripe_key", r"sk-[A-Za-z0-9]{20,}"),
+    ("private_key_block", r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----"),
+)
 
 UNIVERSAL_IGNORED_DIRS = {
     "venv", ".venv", "env", ".env", "node_modules", "build", "dist",
@@ -144,6 +151,8 @@ def load_policy_config(config_path: Path) -> Dict[str, Any]:
         "max_orphans": _as_opt_int(merged.get("max_orphans")),
         "max_unresolved": _as_opt_int(merged.get("max_unresolved")),
         "max_silent_fallbacks": _as_opt_int(merged.get("max_silent_fallbacks")),
+        "max_secrets": _as_opt_int(merged.get("max_secrets")),
+        "max_unsafe_calls": _as_opt_int(merged.get("max_unsafe_calls")),
         "ignore_paths": _as_str_list(merged.get("ignore_paths")),
         "allow_orphan_modules": _as_str_list(merged.get("allow_orphan_modules")),
         "forbidden_imports": _as_str_list(merged.get("forbidden_imports")),
@@ -198,6 +207,8 @@ class CodebaseAuditor:
             "max_orphans": _as_opt_int(resolved_policy.get("max_orphans")),
             "max_unresolved": _as_opt_int(resolved_policy.get("max_unresolved")),
             "max_silent_fallbacks": _as_opt_int(resolved_policy.get("max_silent_fallbacks")),
+            "max_secrets": _as_opt_int(resolved_policy.get("max_secrets")),
+            "max_unsafe_calls": _as_opt_int(resolved_policy.get("max_unsafe_calls")),
             "ignore_paths": _as_str_list(resolved_policy.get("ignore_paths")),
             "allow_orphan_modules": _as_str_list(resolved_policy.get("allow_orphan_modules")),
             "forbidden_imports": _as_str_list(resolved_policy.get("forbidden_imports")),
@@ -603,6 +614,41 @@ class CodebaseAuditor:
 
         return forbidden_hits, banned_hits
 
+    def audit_security_rules(self) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+        """Scans non-test code for ZMB006 hardcoded secret literals and ZMB007 unsafe exec/shell calls."""
+        secret_hits: Dict[str, List[str]] = {}
+        unsafe_hits: Dict[str, List[str]] = {}
+        subprocess_funcs = {"subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_call", "subprocess.check_output"}
+
+        for path in self._get_python_files(include_tests=False):
+            tree = self._parse_file(path)
+            if tree is None:
+                continue
+            rel_p = path.relative_to(self.repo_dir).as_posix()
+            s_list: List[str] = []
+            u_list: List[str] = []
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) >= 20:
+                    for rule_name, pat in SECRET_LITERAL_PATTERNS:
+                        if re.search(pat, node.value):
+                            s_list.append(f"line {getattr(node, 'lineno', 1)}: hardcoded secret literal ({rule_name})")
+                elif isinstance(node, ast.Call):
+                    call_name = _dotted_name(node.func)
+                    if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
+                        u_list.append(f"line {node.lineno}: unsafe dynamic call '{node.func.id}()'")
+                    elif call_name in subprocess_funcs:
+                        for kw in node.keywords:
+                            if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                                u_list.append(f"line {node.lineno}: unsafe '{call_name}(..., shell=True)'")
+
+            if s_list:
+                secret_hits[rel_p] = s_list
+            if u_list:
+                unsafe_hits[rel_p] = u_list
+
+        return secret_hits, unsafe_hits
+
     def evaluate_policy_gates(self, report: Dict[str, Any]) -> Dict[str, Any]:
         """Evaluates .zmb-audit.toml threshold and rule gates against a report."""
         violations: List[str] = []
@@ -610,6 +656,8 @@ class CodebaseAuditor:
         max_orph = self.policy.get("max_orphans")
         max_unres = self.policy.get("max_unresolved")
         max_sil = self.policy.get("max_silent_fallbacks")
+        max_sec = self.policy.get("max_secrets")
+        max_unsafe = self.policy.get("max_unsafe_calls")
 
         if min_hs is not None and int(report.get("health_score", 0)) < int(min_hs):
             violations.append(f"health_score {report.get('health_score', 0)} < min_health_score {min_hs}")
@@ -625,6 +673,11 @@ class CodebaseAuditor:
             violations.append(f"forbidden_import_count {report.get('forbidden_import_count', 0)} > 0")
         if int(report.get("banned_call_count", 0)) > 0:
             violations.append(f"banned_call_count {report.get('banned_call_count', 0)} > 0")
+        sec_cap = 0 if max_sec is None else int(max_sec)
+        if int(report.get("secret_count", 0)) > sec_cap:
+            violations.append(f"secret_count {report.get('secret_count', 0)} > max_secrets {sec_cap}")
+        if max_unsafe is not None and int(report.get("unsafe_exec_count", 0)) > int(max_unsafe):
+            violations.append(f"unsafe_exec_count {report.get('unsafe_exec_count', 0)} > max_unsafe_calls {max_unsafe}")
 
         return {"passed": len(violations) == 0, "violations": violations}
 
@@ -651,6 +704,7 @@ class CodebaseAuditor:
         unresolved = self.audit_unresolved_attribute_calls()
         fallbacks = self.audit_silent_exception_fallbacks()
         forbidden_hits, banned_hits = self.audit_policy_rules()
+        secret_hits, unsafe_hits = self.audit_security_rules()
         hook_status = self.audit_kernel_hook_protection()
 
         py_files = self._get_python_files(include_tests=True)
@@ -659,15 +713,18 @@ class CodebaseAuditor:
         fallback_count = sum(len(v) for v in fallbacks.values())
         forbidden_count = sum(len(v) for v in forbidden_hits.values())
         banned_count = sum(len(v) for v in banned_hits.values())
+        secret_count = sum(len(v) for v in secret_hits.values())
+        unsafe_count = sum(len(v) for v in unsafe_hits.values())
 
         orphan_penalty = min(45, len(orphans) * 5)
         unresolved_penalty = min(45, unresolved_count * 10)
         fallback_penalty = min(30, fallback_count * 2)
         policy_penalty = min(25, (forbidden_count + banned_count) * 5)
+        secret_penalty = min(40, secret_count * 20)
         hook_penalty = 0 if hook_status.get("installed") else 10
         health_score = max(
             0,
-            100 - orphan_penalty - unresolved_penalty - fallback_penalty - policy_penalty - hook_penalty,
+            100 - orphan_penalty - unresolved_penalty - fallback_penalty - policy_penalty - secret_penalty - hook_penalty,
         )
 
         report: Dict[str, Any] = {
@@ -686,6 +743,10 @@ class CodebaseAuditor:
             "forbidden_import_count": forbidden_count,
             "banned_calls": banned_hits,
             "banned_call_count": banned_count,
+            "hardcoded_secrets": secret_hits,
+            "secret_count": secret_count,
+            "unsafe_exec_calls": unsafe_hits,
+            "unsafe_exec_count": unsafe_count,
             "kernel_hook_status": hook_status,
         }
         gate = self.evaluate_policy_gates(report)
@@ -731,6 +792,20 @@ class CodebaseAuditor:
                 "name": "BannedCall",
                 "shortDescription": {"text": "Function or API call banned by .zmb-audit.toml policy"},
                 "defaultConfiguration": {"level": "error"},
+            })
+        if rep.get("secret_count"):
+            rules.append({
+                "id": "ZMB006",
+                "name": "HardcodedSecretLiteral",
+                "shortDescription": {"text": "Hardcoded API key or private key literal detected"},
+                "defaultConfiguration": {"level": "error"},
+            })
+        if rep.get("unsafe_exec_count"):
+            rules.append({
+                "id": "ZMB007",
+                "name": "UnsafeSubprocessOrEval",
+                "shortDescription": {"text": "Unsafe subprocess shell=True or dynamic eval/exec call detected"},
+                "defaultConfiguration": {"level": "warning"},
             })
 
         results: List[Dict[str, Any]] = []
@@ -786,6 +861,28 @@ class CodebaseAuditor:
                     "ruleId": "ZMB005",
                     "level": "error",
                     "message": {"text": f"Policy violation ({item})."},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": file_p}, "region": {"startLine": start_line}}}],
+                })
+
+        for file_p, items in rep.get("hardcoded_secrets", {}).items():
+            for item in items:
+                m = re.match(r"line\s+(\d+):", str(item))
+                start_line = int(m.group(1)) if m else 1
+                results.append({
+                    "ruleId": "ZMB006",
+                    "level": "error",
+                    "message": {"text": f"Secret hygiene violation ({item})."},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": file_p}, "region": {"startLine": start_line}}}],
+                })
+
+        for file_p, items in rep.get("unsafe_exec_calls", {}).items():
+            for item in items:
+                m = re.match(r"line\s+(\d+):", str(item))
+                start_line = int(m.group(1)) if m else 1
+                results.append({
+                    "ruleId": "ZMB007",
+                    "level": "warning",
+                    "message": {"text": f"Security warning ({item})."},
                     "locations": [{"physicalLocation": {"artifactLocation": {"uri": file_p}, "region": {"startLine": start_line}}}],
                 })
 
@@ -847,10 +944,33 @@ class CodebaseAuditor:
                 for h in hits[:3]:
                     lines.append(f"- `{fp}`: {h}")
             lines.append("")
+        if rep.get("hardcoded_secrets") or rep.get("unsafe_exec_calls"):
+            lines.append("### Security Rules (ZMB006 / ZMB007)")
+            for fp, hits in list(rep.get("hardcoded_secrets", {}).items())[:10]:
+                for h in hits[:3]:
+                    lines.append(f"- `[ZMB006]` `{fp}`: {h}")
+            for fp, hits in list(rep.get("unsafe_exec_calls", {}).items())[:10]:
+                for h in hits[:3]:
+                    lines.append(f"- `[ZMB007]` `{fp}`: {h}")
+            lines.append("")
         lines.append(
             f"_zmb-audit v{__version__} · [Team/CI Policy Pack & Governance Kit]({TEAM_POLICY_PACK_URL})_"
         )
         return "\n".join(lines).rstrip() + "\n"
+
+    def to_github_annotations(self, report: Optional[Dict[str, Any]] = None) -> str:
+        """Emits native GitHub Actions ::error / ::warning diff annotations."""
+        sarif = self.to_sarif(report)
+        lines: List[str] = []
+        for res in sarif.get("runs", [{}])[0].get("results", []):
+            rule_id = res.get("ruleId", "ZMB")
+            lvl = "error" if res.get("level") == "error" else "warning"
+            msg = str((res.get("message") or {}).get("text") or "").replace("\n", " ")
+            loc = (res.get("locations") or [{}])[0].get("physicalLocation") or {}
+            uri = str((loc.get("artifactLocation") or {}).get("uri") or ".")
+            line = int((loc.get("region") or {}).get("startLine") or 1)
+            lines.append(f"::{lvl} file={uri},line={line},title={rule_id}::{msg}")
+        return ("\n".join(lines) + "\n") if lines else ""
 
 
 def audit_multiple_repos(
@@ -935,6 +1055,7 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Output results as JSON")
     parser.add_argument("--markdown", action="store_true", help="Output results as a PR-ready Markdown summary")
     parser.add_argument("--sarif", action="store_true", help="Output results as SARIF v2.1.0 JSON for GitHub Code Scanning")
+    parser.add_argument("--github-annotations", action="store_true", help="Emit native GitHub Actions ::error/::warning diff annotations")
     parser.add_argument("--out", type=str, default=None, help="Optional file path to write --json, --sarif, or --markdown output")
     parser.add_argument("--summary-file", type=str, default=None, help="Optional path to write Markdown summary (e.g. GITHUB_STEP_SUMMARY)")
     parser.add_argument(
@@ -957,6 +1078,10 @@ def main() -> int:
 
         if args.summary_file:
             Path(args.summary_file).write_text(md_text, encoding="utf-8")
+        if args.github_annotations:
+            ann_text = auditor.to_github_annotations(report)
+            if ann_text:
+                sys.stdout.write(ann_text)
 
         if args.sarif:
             rendered = json.dumps(auditor.to_sarif(report), indent=2)

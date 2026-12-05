@@ -1,5 +1,5 @@
 name: "ZMB Python AST Auditor"
-description: "Zero-dep Python AST auditor for orphan modules, unresolved calls, silent fallbacks, and .zmb-audit.toml rules."
+description: "Zero-dep Python AST auditor for orphans, unresolved calls, silent fallbacks, secrets, and .zmb-audit.toml CI policies."
 author: "Arthur Devresse & Zero Man Business (ZMB)"
 branding:
   icon: "shield"
@@ -28,6 +28,10 @@ inputs:
     default: ""
   write-step-summary:
     description: "Append Markdown audit summary to GITHUB_STEP_SUMMARY (true/false)"
+    required: false
+    default: "true"
+  github-annotations:
+    description: "Emit native GitHub Actions ::error / ::warning diff annotations (true/false)"
     required: false
     default: "true"
   exclude:
@@ -63,6 +67,7 @@ runs:
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         INPUT_MARKDOWN_FILE: ${{ inputs.markdown-file }}
         INPUT_WRITE_SUMMARY: ${{ inputs.write-step-summary }}
+        INPUT_GITHUB_ANNOTATIONS: ${{ inputs.github-annotations }}
         INPUT_EXCLUDE: ${{ inputs.exclude }}
       run: |
         python - << 'PY'
@@ -114,5 +119,7 @@ runs:
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         if (os.environ.get("INPUT_WRITE_SUMMARY") or "true").lower() == "true" and summary_path:
             cmd.extend(["--summary-file", summary_path])
+        if (os.environ.get("INPUT_GITHUB_ANNOTATIONS") or "true").lower() == "true":
+            cmd.append("--github-annotations")
         sys.exit(subprocess.call(cmd))
         PY
