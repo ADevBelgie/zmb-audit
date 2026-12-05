@@ -2,8 +2,11 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/zmb-audit)](https://pypi.org/project/zmb-audit/)
 [![GitHub release](https://img.shields.io/github/v/release/ADevBelgie/zmb-audit)](https://github.com/ADevBelgie/zmb-audit/releases)
+[![Storefront & Docs](https://img.shields.io/badge/Storefront-Interactive_Rule_Explorer-0284c7)](https://adevbelgie.github.io/zmb-audit/)
 
 A zero-dependency, standard-library-only static AST auditor that catches the exact failure modes AI coding agents introduce while passing unit tests.
+
+Interactive Rule Explorer & Production Toolkits: [https://adevbelgie.github.io/zmb-audit/](https://adevbelgie.github.io/zmb-audit/)
 
 ## What It Catches
 
@@ -95,7 +98,10 @@ jobs:
 
 ## Full Report, Governance Kit & Companion Packs
 
-- **[Failure-Mode Report & Core Governance Kit (EUR 14)](https://devresser.gumroad.com/l/zmb-failure-mode-report)**: 10-chapter empirical postmortem (144+ autonomous cycles), Python 3.14 `sys.monitoring` live-path reachability tracer, cryptographic pre-commit guard, and two-arm benchmark starter.
-- **[Team/CI Policy Pack (EUR 29)](https://devresser.gumroad.com/l/yqrwka)**: Pre-tuned `.zmb-audit.toml` rulesets for LangChain, CrewAI, AutoGen, OpenAI Agents SDK, Pydantic AI, and Claude Code + sticky PR comment workflow + multi-repo HTML scorecard generator.
-- **[Hardened Python MCP Server Starter Kit (EUR 24)](https://devresser.gumroad.com/l/cqknxo)**: Zero-dependency egress allowlist, secret redaction, Windows hidden subprocess guards, and 4 turnkey tools.
-- **[Production IDE Agent Rules & AST Guardrails Pack (EUR 19)](https://devresser.gumroad.com/l/esfvby)**: Drop-in `CLAUDE.md`, `.cursorrules`, `.windsurfrules`, `AGENTS.md`, and enforcing pre-commit AST hook.
+- **[Failure-Mode Report & Core Governance Kit (EUR 14)](https://devresser.gumroad.com/l/zmb-failure-mode-report)**: 10-chapter empirical postmortem (156+ autonomous cycles), Python 3.14 `sys.monitoring` live-path reachability tracer, cryptographic pre-commit guard, and two-arm benchmark starter.
+- **[AI Agent, MCP & Guardrail SVG + React Icon System (EUR 12)](https://devresser.gumroad.com/l/xtwwd)**: 100 monochrome 24x24 `currentColor` SVGs across 10 engineering categories, React TSX/JSX components, dark-mode Architecture Sheet, and MIT license.
+- **[AI Agent & MCP Security Fuzzing Pytest Matrix (EUR 17)](https://devresser.gumroad.com/l/nfowtv)**: Drop-in parameterized `pytest` suite covering 12 SSRF vectors, 10 path traversal vectors, 10 shell injection vectors, synthetic secret leaks, and AST tool-abuse payloads.
+- **[Production IDE Agent Rules & AST Guardrails Pack (EUR 19)](https://devresser.gumroad.com/l/esfvby)**: Drop-in `CLAUDE.md`, `.cursorrules`, `.windsurfrules`, `AGENTS.md`, 3 stack overlays, buyer hook verification tests, and enforcing pre-commit AST hook.
+- **[Hardened Python MCP Server Starter Kit (EUR 24)](https://devresser.gumroad.com/l/cqknxo)**: Zero-dependency egress allowlist, secret redaction, Windows hidden subprocess guards, JSON-RPC smoke tests, and 4 turnkey tools.
+- **[LLM Coding Agent Evaluation & A/B Regression Suite (EUR 24)](https://devresser.gumroad.com/l/tajwqj)**: 15 isolated failure-mode tasks, unbiased `pass@k`, HTML/Markdown scorecards, runnable custom-arm examples, and full verification tests.
+- **[Team/CI Policy Pack (EUR 29)](https://devresser.gumroad.com/l/yqrwka)**: Pre-tuned `.zmb-audit.toml` rulesets for LangChain, CrewAI, AutoGen, OpenAI Agents SDK, Pydantic AI, and Claude Code + bundled `zmb_audit.py v0.5.0` + sticky PR comment workflow + multi-repo HTML scorecard generator.
